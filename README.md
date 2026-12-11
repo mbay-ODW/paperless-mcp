@@ -133,17 +133,31 @@ search_documents({
 ```
 
 #### download_document
-Download a document file by ID.
+Download a document file by ID. By default the file is placed on the file relay and the tool returns a short-lived link (`download_url`, `filename`, `mime_type`, `size_bytes`, `expires_in_seconds`) – the bytes do not travel through the chat. See [File relay](#file-relay).
 
 Parameters:
 - id: Document ID
 - original (optional): If true, downloads original file instead of archived version
+- as_base64 (optional, default false): Return the file as base64 resource (old behaviour)
+- max_downloads (optional, 1–3): How often the link may be downloaded
 
 ```typescript
 download_document({
   id: 123,
   original: false
 })
+```
+
+#### paperless_file_link
+Same as `download_document` in link mode, as a clearly named tool: returns a short-lived download link for a document.
+
+Parameters:
+- id: Document ID
+- original (optional): Link the original file instead of the archived version
+- max_downloads (optional, 1–3)
+
+```typescript
+paperless_file_link({ id: 123, max_downloads: 1 })
 ```
 
 #### get_document_thumbnail
@@ -242,9 +256,12 @@ bulk_edit_documents({
 #### post_document
 Upload a new document to Paperless-NGX.
 
+Exactly one of `url` (preferred) or `file` is required.
+
 Parameters:
-- file: Base64 encoded file content
-- filename: Name of the file
+- url (preferred): HTTPS URL of the file, e.g. a file relay link from another MCP. Links on `RELAY_PUBLIC_HOST` are fetched internally via `RELAY_INTERN_URL`; other hosts must be public (no private/loopback/link-local addresses), max. 100 MB.
+- file: Base64 encoded file content (only for small files without a URL)
+- filename: Name of the file (required with `file`, optional with `url` – taken from `Content-Disposition` or the URL path)
 - title (optional): Title for the document
 - created (optional): DateTime when the document was created (e.g. "2024-01-19" or "2024-01-19 06:15:00+02:00")
 - correspondent (optional): ID of a correspondent
@@ -505,6 +522,18 @@ npm run start -- <baseUrl> <token> --http --port 3000
 <summary>Docker Deployment</summary>
 
 The MCP server can be deployed using Docker and Docker Compose. The Docker image automatically runs in HTTP mode (Streamable HTTP) on port 3000.
+
+### File relay
+
+Files are exchanged as short-lived links via a central file relay instead of base64 in the chat (`download_document`, `paperless_file_link`, `bulk_download_documents` with `as_link`, `post_document` with `url`).
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `RELAY_INTERN_URL` | `http://file-relay:8000` | Relay inside the Docker network |
+| `RELAY_INTERN_TOKEN` / `RELAY_INTERN_TOKEN_FILE` | – | Token for `POST /intern/ablegen`; without it the link tools return a clear error |
+| `RELAY_PUBLIC_HOST` | `relay.bay-ram.de` | URLs on this host are fetched internally via `RELAY_INTERN_URL` |
+
+In `docker-compose.yml` the token is mounted as Docker secret from `/mnt/apps/secrets/file-relay/intern_token` (`RELAY_INTERN_TOKEN_HOST_FILE`); `env-secrets.sh` turns `RELAY_INTERN_TOKEN_FILE` into `RELAY_INTERN_TOKEN`. The container must also join the relay network: `RELAY_NETWORK=link-relay-privat` (private instance, default) or `link-relay-geb` (GEB instance).
 
 ### Docker Compose Configuration
 

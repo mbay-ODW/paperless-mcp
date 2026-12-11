@@ -38,7 +38,11 @@
     },
     {
       "name": "download_document",
-      "description": "Download a document file by ID."
+      "description": "Download a document file by ID (short-lived link by default, base64 with as_base64)."
+    },
+    {
+      "name": "paperless_file_link",
+      "description": "Create a short-lived download link for a document via the file relay."
     },
     {
       "name": "get_document_thumbnail",
@@ -50,7 +54,7 @@
     },
     {
       "name": "post_document",
-      "description": "Upload a new document to Paperless-NGX."
+      "description": "Upload a new document to Paperless-NGX (from a URL or base64)."
     },
     {
       "name": "list_tags",

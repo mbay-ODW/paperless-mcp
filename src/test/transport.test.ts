@@ -4,7 +4,7 @@ import { spawn, ChildProcess } from "node:child_process";
 import path from "node:path";
 import { after, before, test } from "node:test";
 
-const TOOL_COUNT = 34;
+const TOOL_COUNT = 35;
 const PORT = 41000 + (process.pid % 5000);
 const base = `http://127.0.0.1:${PORT}`;
 let child: ChildProcess;

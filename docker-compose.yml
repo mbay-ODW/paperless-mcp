@@ -25,6 +25,17 @@ services:
       # container. Map this to a host path you can read from your file
       # browser (Synology File Station, SMB share, …) – see volumes:.
       - PAPERLESS_EXPORT_DIR=${PAPERLESS_EXPORT_DIR:-/data/exports}
+      # File-Relay: Dateien laufen als kurzlebige Links statt Base64 durch
+      # den Chat (download_document, paperless_file_link, post_document mit
+      # url). Das Token kommt als Docker-Secret; env-secrets.sh macht aus
+      # RELAY_INTERN_TOKEN_FILE=/run/secrets/... die Variable RELAY_INTERN_TOKEN.
+      # Ohne Token melden die Link-Tools das verständlich (as_base64 geht weiter).
+      - RELAY_INTERN_URL=${RELAY_INTERN_URL:-http://file-relay:8000}
+      - RELAY_INTERN_TOKEN_FILE=/run/secrets/relay_intern_token
+      # URLs auf diesen Host werden intern über RELAY_INTERN_URL geholt
+      - RELAY_PUBLIC_HOST=${RELAY_PUBLIC_HOST:-relay.bay-ram.de}
+    secrets:
+      - relay_intern_token
     volumes:
       # Host directory where bulk-export ZIPs land. Point this at a path
       # you can reach from your file browser. Default lives next to the
@@ -59,6 +70,14 @@ services:
       # stack, e.g. "paperless_default" or just "default" in the same compose
       # project.
       - paperless
+      # Netz, über das der File-Relay (file-relay:8000) erreichbar ist:
+      #   privat (paperless-mcp):     RELAY_NETWORK=link-relay-privat (Standard)
+      #   GEB    (paperless-geb-mcp): RELAY_NETWORK=link-relay-geb
+      - relay
+
+secrets:
+  relay_intern_token:
+    file: ${RELAY_INTERN_TOKEN_HOST_FILE:-/mnt/apps/secrets/file-relay/intern_token}
 
 networks:
   traefik:
@@ -66,3 +85,6 @@ networks:
   paperless:
     external: true
     name: ${PAPERLESS_NETWORK:-paperless_default}
+  relay:
+    external: true
+    name: ${RELAY_NETWORK:-link-relay-privat}

@@ -10,6 +10,12 @@ import { arrayNotEmpty, objectNotEmpty } from "./utils/empty";
 import { withErrorHandling } from "./utils/middlewares";
 import { validateCustomFields } from "./utils/monetary";
 import { CUSTOM_FIELD_VALUE_DESCRIPTION } from "./utils/descriptions";
+import {
+  RELAY_LINK_HINWEIS,
+  dateinameAusContentDisposition,
+  relayAblegen,
+  urlAbholen,
+} from "../api/relay";
 
 // Container-side directory the export tool writes ZIPs into. The host
 // path is configured via the docker-compose volume mount; the value
@@ -122,10 +128,25 @@ export function registerDocumentTools(server: McpServer, api: PaperlessAPI) {
     "post_document",
     {
       description:
-        "Upload a new document to Paperless-NGX with optional metadata like title, correspondent, document type, tags, and custom fields.",
+        "Upload a new document to Paperless-NGX with optional metadata like title, correspondent, document type, tags, and custom fields. " +
+        "PREFERRED: pass `url` (e.g. a download link from the file relay or another MCP tool such as a Nextcloud/mail/print link) – " +
+        "the server fetches the file itself, nothing travels through the chat. Only use `file` (base64) for small files that exist " +
+        "nowhere else. Exactly one of `url` or `file` is required; `filename` is optional with `url` (taken from the download).",
       inputSchema: z.object({
-        file: z.string(),
-        filename: z.string(),
+        url: z
+          .string()
+          .optional()
+          .describe(
+            "HTTPS URL of the file to upload (preferred over `file`). Links of the file relay are fetched internally."
+          ),
+        file: z
+          .string()
+          .optional()
+          .describe("Base64-encoded file content – only if no `url` is available"),
+        filename: z
+          .string()
+          .optional()
+          .describe("Name of the file; required with `file`, optional with `url`"),
         title: z.string().optional(),
         created: z.string().optional(),
         correspondent: z.number().optional(),
@@ -138,16 +159,29 @@ export function registerDocumentTools(server: McpServer, api: PaperlessAPI) {
     },
     withErrorHandling(async (args, extra) => {
       if (!api) throw new Error("Please configure API connection first");
-
-      // Validate base64 input
-      const base64Regex = /^[A-Za-z0-9+/]*={0,2}$/;
-      if (!base64Regex.test(args.file)) {
-        throw new Error("Invalid base64-encoded file data. Please provide a valid base64 string.");
+      const { file, url, filename, ...metadata } = args;
+      if ((file ? 1 : 0) + (url ? 1 : 0) !== 1) {
+        throw new Error("Provide exactly one of `url` (preferred) or `file` (base64).");
       }
-      const { file, filename, ...metadata } = args;
-      const document = Buffer.from(file, "base64");
 
-      const response = await api.postDocument(document, filename, metadata);
+      let document: Buffer;
+      let name: string;
+      if (url) {
+        const abgeholt = await urlAbholen(url);
+        document = abgeholt.data;
+        name = filename || abgeholt.filename;
+      } else {
+        if (!filename) throw new Error("`filename` is required when uploading via `file`.");
+        // Validate base64 input
+        const base64Regex = /^[A-Za-z0-9+/]*={0,2}$/;
+        if (!base64Regex.test(file!)) {
+          throw new Error("Invalid base64-encoded file data. Please provide a valid base64 string.");
+        }
+        document = Buffer.from(file!, "base64");
+        name = filename;
+      }
+
+      const response = await api.postDocument(document, name, metadata);
       let result;
       if (typeof response === "string" && /^\d+$/.test(response)) {
         result = { id: Number(response) };
@@ -305,36 +339,37 @@ export function registerDocumentTools(server: McpServer, api: PaperlessAPI) {
     })
   );
 
+  const MAX_DOWNLOADS_SCHEMA = z
+    .number()
+    .int()
+    .min(1)
+    .max(3)
+    .optional()
+    .describe("How often the link may be downloaded (1–3, relay default if omitted)");
+
   server.registerTool(
     "download_document",
     {
       description:
-        "Download a document file by ID. Returns the document as a base64-encoded resource.",
+        "Download a document file by ID. By default returns a short-lived download link (download_url) via the file relay – " +
+        "the file does NOT travel through the chat. Give the link to the user or pass it as `url` to another tool. " +
+        "Set as_base64=true only if you really need the bytes inline (old behaviour, small files only).",
       inputSchema: z.object({
         id: z.number(),
         original: z.boolean().optional(),
+        as_base64: z
+          .boolean()
+          .optional()
+          .describe("Return the file as base64 resource instead of a link (default false)"),
+        max_downloads: MAX_DOWNLOADS_SCHEMA,
       }),
     },
     withErrorHandling(async (args, extra) => {
       if (!api) throw new Error("Please configure API connection first");
-      const response = await api.downloadDocument(args.id, args.original);
-
-      // Pull the original filename out of Content-Disposition (axios returns
-      // headers either as a Map-like object or a plain dict depending on
-      // the adapter, hence the dual access).
-      const cdRaw =
-        typeof response.headers.get === "function"
-          ? response.headers.get("content-disposition")
-          : response.headers["content-disposition"];
-      const filename = cdRaw?.split("filename=")[1]?.replace(/"/g, "") || `document-${args.id}.pdf`;
-
-      // The Paperless API echoes the actual MIME type back; default to
-      // application/pdf since that's what `?original=false` returns.
-      const ctRaw =
-        typeof response.headers.get === "function"
-          ? response.headers.get("content-type")
-          : response.headers["content-type"];
-      const mimeType = (ctRaw ?? "application/pdf").split(";")[0].trim();
+      if (!args.as_base64) {
+        return dokumentAlsLink(api, args.id, args.original, args.max_downloads);
+      }
+      const { data, filename, mimeType } = await dokumentLaden(api, args.id, args.original);
 
       // RFC 3986: an MCP resource `uri` must have a scheme. `document-1583.pdf`
       // alone is rejected by the SDK validator with "malformed response".
@@ -343,23 +378,40 @@ export function registerDocumentTools(server: McpServer, api: PaperlessAPI) {
       const safeName = encodeURIComponent(filename);
       const uri = `paperless://documents/${args.id}/${safeName}`;
 
-      // axios `responseType: "arraybuffer"` gives us an ArrayBuffer in the
-      // browser/edge runtimes and a Buffer in Node. Wrap in Uint8Array to
-      // get a consistent base64 round-trip on either.
-      const blob = Buffer.from(new Uint8Array(response.data)).toString("base64");
-
       return {
         content: [
           {
             type: "resource",
             resource: {
               uri,
-              blob,
+              blob: data.toString("base64"),
               mimeType,
             },
           },
         ],
       };
+    })
+  );
+
+  server.registerTool(
+    "paperless_file_link",
+    {
+      description:
+        "Create a short-lived download link (file relay) for a Paperless document – the file does NOT travel through the chat. " +
+        "Use this to hand a document to the user or to another tool (printing, Nextcloud, mail, …) that accepts a `url`. " +
+        "Returns download_url, filename, mime_type, size_bytes, expires_in_seconds.",
+      inputSchema: z.object({
+        id: z.number().describe("Document ID"),
+        original: z
+          .boolean()
+          .optional()
+          .describe("If true, link the original file instead of the archived (OCR) PDF"),
+        max_downloads: MAX_DOWNLOADS_SCHEMA,
+      }),
+    },
+    withErrorHandling(async (args, extra) => {
+      if (!api) throw new Error("Please configure API connection first");
+      return dokumentAlsLink(api, args.id, args.original, args.max_downloads);
     })
   );
 
@@ -483,6 +535,8 @@ export function registerDocumentTools(server: McpServer, api: PaperlessAPI) {
         "to avoid blowing the LLM's context. For larger batches, narrow the",
         "ID list, set content='archive' (smaller than 'both'), or call",
         "download_document per id and stream out-of-band.",
+        "Set as_link=true to get a short-lived download link (file relay)",
+        "instead of base64 – preferred, nothing travels through the chat.",
       ].join(" "),
       inputSchema: z.object({
         ids: z.array(z.number()).min(1).describe("List of document IDs to include in the archive"),
@@ -500,6 +554,11 @@ export function registerDocumentTools(server: McpServer, api: PaperlessAPI) {
           .describe(
             "If true, mirror the on-disk directory layout configured in Paperless's filename-formatting setting"
           ),
+        as_link: z
+          .boolean()
+          .optional()
+          .describe("Return a short-lived download link via the file relay instead of base64 (default false)"),
+        max_downloads: MAX_DOWNLOADS_SCHEMA,
       }),
     },
     withErrorHandling(async (args, extra) => {
@@ -523,6 +582,13 @@ export function registerDocumentTools(server: McpServer, api: PaperlessAPI) {
           ? response.headers.get("content-type")
           : response.headers["content-type"];
       const mimeType = (ctRaw ?? "application/zip").split(";")[0].trim();
+
+      if (args.as_link) {
+        const ablage = await relayAblegen(new Uint8Array(response.data), filename, mimeType, {
+          maxDownloads: args.max_downloads,
+        });
+        return linkAntwort(ablage, { document_count: args.ids.length });
+      }
 
       const safeName = encodeURIComponent(filename);
       const uri = `paperless://documents/bulk/${safeName}`;
@@ -651,6 +717,62 @@ export function registerDocumentTools(server: McpServer, api: PaperlessAPI) {
       return convertDocsWithNames(response, api);
     })
   );
+}
+
+/** Read a response header from axios (Map-like object or plain dict). */
+function headerWert(response: { headers: any }, name: string): string | undefined {
+  const h = response.headers ?? {};
+  const wert = typeof h.get === "function" ? h.get(name) : h[name];
+  return wert == null ? undefined : String(wert);
+}
+
+/** Load a document file from Paperless with filename and MIME type. */
+async function dokumentLaden(api: PaperlessAPI, id: number, original?: boolean) {
+  const response = await api.downloadDocument(id, original);
+  const filename =
+    dateinameAusContentDisposition(headerWert(response, "content-disposition")) ||
+    `document-${id}.pdf`;
+  // The Paperless API echoes the actual MIME type back; default to
+  // application/pdf since that's what `?original=false` returns.
+  const mimeType = (headerWert(response, "content-type") ?? "application/pdf").split(";")[0].trim();
+  // axios `responseType: "arraybuffer"` gives an ArrayBuffer or a Buffer.
+  const data = Buffer.from(new Uint8Array(response.data));
+  return { data, filename, mimeType };
+}
+
+/** Put a document into the file relay and return the link as tool result. */
+async function dokumentAlsLink(
+  api: PaperlessAPI,
+  id: number,
+  original?: boolean,
+  maxDownloads?: number
+) {
+  const { data, filename, mimeType } = await dokumentLaden(api, id, original);
+  const ablage = await relayAblegen(data, filename, mimeType, { maxDownloads });
+  return linkAntwort(ablage, { id });
+}
+
+function linkAntwort(
+  ablage: Awaited<ReturnType<typeof relayAblegen>>,
+  extra: Record<string, unknown>
+) {
+  return {
+    content: [
+      {
+        type: "text" as const,
+        text: JSON.stringify({
+          ...extra,
+          download_url: ablage.download_url,
+          filename: ablage.filename,
+          mime_type: ablage.mime_type,
+          size_bytes: ablage.size_bytes,
+          expires_in_seconds: ablage.expires_in_seconds,
+          max_downloads: ablage.max_downloads,
+          hinweis: RELAY_LINK_HINWEIS,
+        }),
+      },
+    ],
+  };
 }
 
 /** Pretty-print a byte count (B / KB / MB / GB). Used by the export tool. */
