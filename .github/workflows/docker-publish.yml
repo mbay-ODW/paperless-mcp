@@ -82,6 +82,7 @@ jobs:
           docker run -d --name paperless-mcp-smoke \
             -e PAPERLESS_URL=http://example.test \
             -e PAPERLESS_API_KEY=ci-smoke-token \
+            -e ALLOW_NO_AUTH=true \
             -p 3000:3000 \
             paperless-mcp:smoke
           for i in $(seq 1 30); do

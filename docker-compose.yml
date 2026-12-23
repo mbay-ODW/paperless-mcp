@@ -9,7 +9,7 @@ services:
       - PAPERLESS_API_KEY=${PAPERLESS_API_KEY}
       - PAPERLESS_PUBLIC_URL=${PAPERLESS_PUBLIC_URL:-${PAPERLESS_URL}}
       # Auth
-      - MCP_API_KEY=${MCP_API_KEY}
+      - MCP_API_KEY=${MCP_API_KEY:?MCP_API_KEY is not set}
       # Direct internal Authelia URL (recommended) or external via Traefik:
       # https://paperless-mcp.${DOMAIN}/api/oidc/introspection
       - OIDC_INTROSPECTION_URL=${OIDC_INTROSPECTION_URL:-http://authelia:9091/api/oidc/introspection}

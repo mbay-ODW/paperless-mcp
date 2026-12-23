@@ -28,6 +28,8 @@ services:
       - "${PAPERLESS_PUBLIC_URL:-${PAPERLESS_URL}}"
     environment:
       - LOG_LEVEL=${LOG_LEVEL:-debug}
+      # Local only (port bound to 127.0.0.1): run without auth
+      - ALLOW_NO_AUTH=true
       - PAPERLESS_URL=${PAPERLESS_URL}
       - PAPERLESS_API_KEY=${PAPERLESS_API_KEY}
       - PAPERLESS_PUBLIC_URL=${PAPERLESS_PUBLIC_URL:-${PAPERLESS_URL}}
