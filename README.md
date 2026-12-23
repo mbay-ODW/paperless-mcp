@@ -523,6 +523,10 @@ npm run start -- <baseUrl> <token> --http --port 3000
 
 The MCP server can be deployed using Docker and Docker Compose. The Docker image automatically runs in HTTP mode (Streamable HTTP) on port 3000.
 
+### OIDC token check
+
+Bearer tokens (other than the static `MCP_API_KEY`) are introspected at `OIDC_INTROSPECTION_URL`. Only active access tokens whose `client_id` is in the allow-list are accepted. By default the list contains only `OIDC_CLIENT_ID`, so the MCP client has to sign in with that client. `OIDC_ALLOWED_CLIENT_IDS` (comma separated) replaces the default; include `OIDC_CLIENT_ID` in it if it should stay allowed.
+
 ### File relay
 
 Files are exchanged as short-lived links via a central file relay instead of base64 in the chat (`download_document`, `paperless_file_link`, `bulk_download_documents` with `as_link`, `post_document` with `url`).

@@ -15,6 +15,11 @@ import { randomUUID } from "node:crypto";
 import express from "express";
 import { parseArgs } from "node:util";
 import { PaperlessAPI } from "./api/PaperlessAPI";
+import {
+  allowedClientIds,
+  checkIntrospection,
+  looksLikeNonAccessToken,
+} from "./oidcGuard";
 import { registerCorrespondentTools } from "./tools/correspondents";
 import { registerCustomFieldTools } from "./tools/customFields";
 import { registerDocumentTools } from "./tools/documents";
@@ -150,7 +155,8 @@ The document tools return JSON data with document IDs that you can use to constr
     //   1. Neither MCP_API_KEY nor OIDC configured → refuse to start
     //      (ALLOW_NO_AUTH=true lets all requests pass, local dev only)
     //   2. Bearer == MCP_API_KEY → ok
-    //   3. Bearer JWT → introspect against Authelia → active=true → ok
+    //   3. Bearer access token → introspect against Authelia → active and
+    //      issued to an allowed client (see oidcGuard.ts) → ok
     //   4. Otherwise → 401
     // ------------------------------------------------------------------
     const mcpApiKey = process.env.MCP_API_KEY ?? "";
@@ -159,9 +165,13 @@ The document tools return JSON data with document IDs that you can use to constr
     const oidcClientSecret = process.env.OIDC_CLIENT_SECRET ?? "";
     const oauthIssuer = process.env.OAUTH_ISSUER ?? "";
     const mcpServerUrl = process.env.MCP_SERVER_URL ?? "";
+    const oidcAllowedClients = allowedClientIds(
+      oidcClientId,
+      process.env.OIDC_ALLOWED_CLIENT_IDS ?? ""
+    );
 
     log.info(
-      `[auth] config: MCP_API_KEY=${mcpApiKey ? `set(${mcpApiKey.length} chars)` : "NOT SET"} OIDC_INTROSPECTION_URL=${oidcIntrospectionUrl || "NOT SET"} OIDC_CLIENT_ID=${oidcClientId || "NOT SET"} OIDC_CLIENT_SECRET=${oidcClientSecret ? `set(${oidcClientSecret.length} chars)` : "NOT SET"}`
+      `[auth] config: MCP_API_KEY=${mcpApiKey ? `set(${mcpApiKey.length} chars)` : "NOT SET"} OIDC_INTROSPECTION_URL=${oidcIntrospectionUrl || "NOT SET"} OIDC_CLIENT_ID=${oidcClientId || "NOT SET"} OIDC_CLIENT_SECRET=${oidcClientSecret ? `set(${oidcClientSecret.length} chars)` : "NOT SET"} allowed_clients=${[...oidcAllowedClients].join(",") || "NONE"}`
     );
     log.info(
       `[oauth-discovery] OAUTH_ISSUER=${oauthIssuer || "NOT SET"} MCP_SERVER_URL=${mcpServerUrl || "NOT SET"}`
@@ -193,11 +203,6 @@ The document tools return JSON data with document IDs that you can use to constr
       }
 
       const auth = req.headers.authorization ?? "";
-      const authPreview = auth
-        ? auth.slice(0, 20) + (auth.length > 20 ? "…" : "")
-        : "(none)";
-      log.debug(`[auth] ${tag} – Authorization: ${authPreview}`);
-
       if (!auth) {
         log.warn(`[auth] ${tag} – DENY: no Authorization header`);
         return { ok: false, reason: "no_header" };
@@ -226,6 +231,12 @@ The document tools return JSON data with document IDs that you can use to constr
       }
 
       const jwtToken = auth.slice(7);
+      const deny = (reason: string): AuthResult => {
+        log.warn(`[auth] DENY: ${reason}`);
+        return { ok: false, reason: "invalid_token" };
+      };
+      if (looksLikeNonAccessToken(jwtToken)) return deny("not an access token");
+
       log.debug(
         `[auth] ${tag} – introspecting token (len=${jwtToken.length}) against ${oidcIntrospectionUrl}`
       );
@@ -240,38 +251,32 @@ The document tools return JSON data with document IDs that you can use to constr
             "Content-Type": "application/x-www-form-urlencoded",
             Authorization: `Basic ${credentials}`,
           },
-          body: `token=${encodeURIComponent(jwtToken)}`,
+          body: `token=${encodeURIComponent(jwtToken)}&token_type_hint=access_token`,
           signal: AbortSignal.timeout(5000),
         });
-        const elapsed = Date.now() - startedAt;
-        const body = await resp.text();
         log.debug(
-          `[auth] ${tag} – introspection HTTP ${resp.status} in ${elapsed}ms, body: ${body.slice(0, 300)}`
+          `[auth] ${tag} – introspection HTTP ${resp.status} in ${Date.now() - startedAt}ms`
         );
         if (resp.status !== 200) {
-          log.warn(
-            `[auth] ${tag} – DENY: introspection returned non-200 (${resp.status})`
-          );
-          return { ok: false, reason: "invalid_token" };
+          return deny(`introspection returned non-200 (${resp.status})`);
         }
-        const data = JSON.parse(body) as {
-          active?: boolean;
-          sub?: string;
-          scope?: string;
-          aud?: string;
-          exp?: number;
-        };
-        if (data.active === true) {
-          log.info(
-            `[auth] ${tag} – OK: OIDC token active sub=${data.sub ?? "?"} scope=${data.scope ?? "?"}`
-          );
-          return { ok: true };
+        let data: unknown;
+        try {
+          data = await resp.json();
+        } catch {
+          // The parser message would quote the response body.
+          return deny("introspection response is not JSON");
         }
-        log.warn(`[auth] ${tag} – DENY: OIDC token not active`);
-        return { ok: false, reason: "invalid_token" };
+        const [ok, reason] = checkIntrospection(data, oidcAllowedClients);
+        if (!ok) return deny(reason);
+        const { sub, scope } = data as { sub?: string; scope?: string };
+        log.info(
+          `[auth] ${tag} – OK: OIDC token active sub=${sub ?? "?"} scope=${scope ?? "?"}`
+        );
+        return { ok: true };
       } catch (e) {
         log.error(`[auth] ${tag} – introspection exception:`, e);
-        return { ok: false, reason: "invalid_token" };
+        return deny("introspection request failed");
       }
     };
 
