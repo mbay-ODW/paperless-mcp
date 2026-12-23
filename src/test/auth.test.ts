@@ -11,7 +11,7 @@ let nextPort = 46000 + (process.pid % 5000);
 function start(extra: Record<string, string>) {
   const port = nextPort++;
   const env: NodeJS.ProcessEnv = { ...process.env, PAPERLESS_URL: "http://127.0.0.1:9", PAPERLESS_API_KEY: "token" };
-  for (const k of ["MCP_API_KEY", "ALLOW_NO_AUTH", "OIDC_INTROSPECTION_URL", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET"]) {
+  for (const k of ["MCP_API_KEY", "ALLOW_NO_AUTH", "OIDC_INTROSPECTION_URL", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET", "OIDC_ALLOWED_CLIENT_IDS"]) {
     delete env[k];
   }
   const child = spawn(
@@ -77,7 +77,7 @@ test("OIDC only: tokens are introspected, nothing passes unchecked", async (t) =
     req.on("data", (d) => (body += d));
     req.on("end", () => {
       res.setHeader("Content-Type", "application/json");
-      res.end(JSON.stringify({ active: body === "token=good" }));
+      res.end(JSON.stringify({ active: new URLSearchParams(body).get("token") === "good", client_id: "c" }));
     });
   });
   await new Promise<void>((r) => introspection.listen(0, "127.0.0.1", () => r()));
@@ -95,6 +95,72 @@ test("OIDC only: tokens are introspected, nothing passes unchecked", async (t) =
   assert.equal(await status(s.port, "Bearer "), 401);
   assert.equal(await status(s.port, "Bearer bad"), 401);
   assert.equal(await status(s.port, "Bearer good"), 200);
+});
+
+// Fake issuer: the token selects the answer; records what it was asked.
+async function fakeIssuer() {
+  const answers: Record<string, [number, string]> = {
+    own: [200, JSON.stringify({ active: true, client_id: "c" })],
+    foreign: [200, JSON.stringify({ active: true, client_id: "other" })],
+    anonymous: [200, JSON.stringify({ active: true })],
+    refresh: [200, JSON.stringify({ active: true, client_id: "c", token_use: "refresh_token" })],
+    error: [500, JSON.stringify({ active: true, client_id: "c" })],
+    html: [200, "<html>"],
+  };
+  const seen: URLSearchParams[] = [];
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (d) => (body += d));
+    req.on("end", () => {
+      const form = new URLSearchParams(body);
+      seen.push(form);
+      const [code, payload] = answers[form.get("token") ?? ""] ?? [200, JSON.stringify({ active: true, client_id: "c" })];
+      res.writeHead(code, { "Content-Type": "application/json" });
+      res.end(payload);
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  const env = {
+    OIDC_INTROSPECTION_URL: `http://127.0.0.1:${(server.address() as AddressInfo).port}/`,
+    OIDC_CLIENT_ID: "c",
+    OIDC_CLIENT_SECRET: "s",
+  };
+  const close = () => {
+    server.closeAllConnections();
+    server.close();
+  };
+  return { env, seen, close };
+}
+
+test("OIDC: only access tokens of the own client are accepted", async (t) => {
+  const issuer = await fakeIssuer();
+  const s = start(issuer.env);
+  t.after(() => {
+    s.child.kill();
+    issuer.close();
+  });
+  assert.equal(await status(s.port), 401);
+  assert.equal(await status(s.port, "Bearer own"), 200);
+  for (const token of ["foreign", "anonymous", "refresh", "error", "html"]) {
+    assert.equal(await status(s.port, `Bearer ${token}`), 401, token);
+  }
+  assert.equal(issuer.seen[0].get("token_type_hint"), "access_token");
+  const asked = issuer.seen.length;
+  // The issuer would accept these: they must be rejected before it is asked.
+  assert.equal(await status(s.port, "Bearer authelia_rt_x"), 401);
+  assert.equal(await status(s.port, "Bearer authelia_ac_x"), 401);
+  assert.equal(issuer.seen.length, asked);
+});
+
+test("OIDC: OIDC_ALLOWED_CLIENT_IDS replaces the own client", async (t) => {
+  const issuer = await fakeIssuer();
+  const s = start({ ...issuer.env, OIDC_ALLOWED_CLIENT_IDS: "x, other" });
+  t.after(() => {
+    s.child.kill();
+    issuer.close();
+  });
+  assert.equal(await status(s.port, "Bearer foreign"), 200);
+  assert.equal(await status(s.port, "Bearer own"), 401);
 });
 
 test("ALLOW_NO_AUTH=true is the explicit way out", async (t) => {
